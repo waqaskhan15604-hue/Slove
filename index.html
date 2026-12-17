@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CrossX PRO — Arbitrage Scanner</title>
+<style>
+:root{color-scheme:dark;--bg:#0b1020;--panel:#141c31;--line:#26334f;--muted:#9eabc5;--green:#31d69a;--red:#ff6b78;--blue:#78a9ff}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:#edf2ff;font:14px system-ui,Arial,sans-serif}
+header{padding:22px 16px 14px;max-width:1200px;margin:auto}h1{margin:0;font-size:25px;letter-spacing:.4px}header p{color:var(--muted);margin:6px 0}
+main{max-width:1200px;margin:auto;padding:0 16px 36px}.panel{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:14px;margin:12px 0}
+.controls{display:flex;gap:10px;align-items:end;flex-wrap:wrap}.field{display:flex;flex-direction:column;gap:5px;color:var(--muted);font-size:12px}
+input,select,button{background:#0d1528;color:#edf2ff;border:1px solid var(--line);border-radius:8px;padding:10px;font:inherit}
+input{width:110px}button{background:#2867d7;border:0;font-weight:700;cursor:pointer}button:disabled{opacity:.5}
+.note{font-size:12px;color:var(--muted);line-height:1.5}.status{margin-top:12px;color:var(--blue);min-height:20px}
+.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}.stat{background:#0d1528;border:1px solid var(--line);border-radius:10px;padding:12px}.stat b{display:block;font-size:20px;margin-top:4px}
+.tablewrap{overflow:auto}table{width:100%;border-collapse:collapse;min-width:850px}th,td{text-align:left;padding:11px 9px;border-bottom:1px solid var(--line);white-space:nowrap}th{color:var(--muted);font-size:12px}
+.good{color:var(--green);font-weight:700}.bad{color:var(--red)}.muted{color:var(--muted)}.tag{border:1px solid var(--line);border-radius:20px;padding:3px 7px;font-size:11px}
+small{color:var(--muted)}footer{max-width:1200px;margin:auto;padding:0 16px 30px;color:var(--muted);font-size:12px}
+@media(max-width:600px){.stats{grid-template-columns:1fr 1fr}.stats .stat:last-child{grid-column:span 2}h1{font-size:22px}}
+</style>
+</head>
+<body>
+<header><h1>CrossX <span style="color:#78a9ff">PRO</span></h1><p>Three-exchange spot arbitrage scanner · GitHub Pages edition</p></header>
+<main>
+<section class="panel">
+ <div class="controls">
+  <label class="field">Minimum spread (%)<input id="minSpread" type="number" value="1" min="0.1" step="0.1"></label>
+  <label class="field">Trade budget (USDT)<input id="budget" type="number" value="100" min="5" step="5"></label>
+  <label class="field">Max opportunities to verify<select id="maxChecks"><option>30</option><option selected>60</option><option>100</option></select></label>
+  <button id="scanBtn">Start scan</button>
+ </div>
+ <div class="note" style="margin-top:12px">Scans USDT spot markets from Binance, MEXC and Bitget. Candidates are checked against order-book depth using your selected budget. Public APIs only; no keys required.</div>
+ <div id="status" class="status">Ready. Press Start scan.</div>
+</section>
+<section class="panel stats">
+ <div class="stat"><small>Markets discovered</small><b id="markets">—</b></div>
+ <div class="stat"><small>Spread candidates</small><b id="candidates">—</b></div>
+ <div class="stat"><small>Depth-checked matches</small><b id="verified">—</b></div>
+</section>
+<section class="panel">
+ <div style="display:flex;justify-content:space-between;gap:10px;align-items:center;flex-wrap:wrap"><b>Arbitrage opportunities</b><span class="tag">Live public market data</span></div>
+ <div class="tablewrap"><table><thead><tr><th>Pair</th><th>Buy exchange</th><th>Buy ask</th><th>Sell exchange</th><th>Sell bid</th><th>Spread</th><th>Est. net*</th><th>Depth result</th></tr></thead><tbody id="results"><tr><td colspan="8" class="muted">No scan yet.</td></tr></tbody></table></div>
+ <p class="note">*Estimated net subtracts an assumed 0.20% total trading fees. Actual fees vary by account and VIP tier. Order-book depth is a snapshot, not a guarantee of execution.</p>
+</section>
+<section class="panel">
+ <b>Important limitations</b>
+ <p class="note">This GitHub Pages edition cannot securely verify whether deposits and withdrawals are enabled on both exchanges, or whether matching transfer networks are available. It does not execute trades or transfers. Before trading, manually confirm deposit/withdrawal status, exact network and contract, fees, minimums, and account restrictions on both exchanges. A displayed spread is not guaranteed profit.</p>
+ <p class="note">If an exchange blocks browser requests (CORS), its data will show as unavailable. GitHub Pages cannot fix exchange-side browser restrictions.</p>
+</section>
+</main>
+<footer>CrossX PRO · Use at your own risk. Never enter API keys or secrets into this static website.</footer>
+<script>
+const $ = id => document.getElementById(id);
+const status = msg => $('status').textContent = msg;
+const fmt = n => Number(n).toLocaleString(undefined,{maximumFractionDigits:8});
+const feeRate = 0.002;
+const venues = ['Binance','MEXC','Bitget'];
+
+async function getJSON(url) {
+  const r = await fetch(url, {cache:'no-store'});
+  if (!r.ok) throw new Error(`${r.status} ${r.statusText}`);
+  return r.json();
+}
+function cleanPair(symbol) {
+  if (!symbol || !symbol.endsWith('USDT')) return null;
+  const base = symbol.slice(0,-4);
+  if (!base || ['USDT','USDC','BUSD','TUSD','FDUSD','USDP','DAI'].includes(base)) return null;
+  return base;
+}
+async function loadBinance() {
+  const [info,ticks] = await Promise.all([
+    getJSON('https://api.binance.com/api/v3/exchangeInfo'),
+    getJSON('https://api.binance.com/api/v3/ticker/bookTicker')
+  ]);
+  const active = new Set(info.symbols.filter(x=>x.status==='TRADING' && x.isSpotTradingAllowed && x.quoteAsset==='USDT').map(x=>x.symbol));
+  const map = new Map();
+  for (const t of ticks) if(active.has(t.symbol) && cleanPair(t.symbol) && +t.askPrice>0 && +t.bidPrice>0) map.set(t.symbol,{ask:+t.askPrice,bid:+t.bidPrice});
+  return map;
+}
+async function loadMexc() {
+  const [info,ticks] = await Promise.all([
+    getJSON('https://api.mexc.com/api/v3/exchangeInfo'),
+    getJSON('https://api.mexc.com/api/v3/ticker/bookTicker')
+  ]);
+  const active = new Set((info.symbols||[]).filter(x=>x.status==='1' && x.quoteAsset==='USDT').map(x=>x.symbol));
+  const map = new Map();
+  for (const t of (Array.isArray(ticks)?ticks:[])) if(active.has(t.symbol) && cleanPair(t.symbol) && +t.askPrice>0 && +t.bidPrice>0) map.set(t.symbol,{ask:+t.askPrice,bid:+t.bidPrice});
+  return map;
+}
+async function loadBitgetSafe() {
+  const data = await getJSON('https://api.bitget.com/api/v2/spot/market/tickers');
+  const rows = data.data || [];
+  const map = new Map();
+  for (const t of rows) {
+    const s=t.symbol;
+    if(s && s.endsWith('USDT') && cleanPair(s) && +t.askPr>0 && +t.bidPr>0) map.set(s,{ask:+t.askPr,bid:+t.bidPr});
+  }
+  return map;
+}
+async function orderBook(venue,symbol) {
+  let data;
+  if(venue==='Binance') {
+    data=await getJSON(`https://api.binance.com/api/v3/depth?symbol=${encodeURIComponent(symbol)}&limit=100`);
+    return {asks:data.asks.map(x=>[+x[0],+x[1]]),bids:data.bids.map(x=>[+x[0],+x[1]])};
+  }
+  if(venue==='MEXC') {
+    data=await getJSON(`https://api.mexc.com/api/v3/depth?symbol=${encodeURIComponent(symbol)}&limit=100`);
+    return {asks:data.asks.map(x=>[+x[0],+x[1]]),bids:data.bids.map(x=>[+x[0],+x[1]])};
+  }
+  data=await getJSON(`https://api.bitget.com/api/v2/spot/market/orderbook?symbol=${encodeURIComponent(symbol)}&type=step0&limit=100`);
+  const d=data.data||{};
+  return {asks:(d.asks||[]).map(x=>[+x[0],+x[1]]),bids:(d.bids||[]).map(x=>[+x[0],+x[1]])};
+}
+function buyWithQuote(asks,budget) {
+  let left=budget,qty=0,cost=0;
+  for(const [p,q] of asks) { const take=Math.min(q,left/p); qty+=take;cost+=take*p;left-=take*p;if(left<0.000001)break; }
+  return {qty,cost,filled:left<=Math.max(.01,budget*.002)};
+}
+function sellBase(bids,qty) {
+  let left=qty,proceeds=0;
+  for(const [p,q] of bids) {const take=Math.min(q,left);proceeds+=take*p;left-=take;if(left<1e-10)break;}
+  return {proceeds,filled:left<=Math.max(1e-10,qty*.002)};
+}
+async function runScan() {
+  const btn=$('scanBtn');btn.disabled=true;
+  $('results').innerHTML='<tr><td colspan="8" class="muted">Loading exchange markets…</td></tr>';
+  $('markets').textContent=$('candidates').textContent=$('verified').textContent='…';
+  try {
+    const loaders=[
+      ['Binance',loadBinance],
+      ['MEXC',loadMexc],
+      ['Bitget',loadBitgetSafe]
+    ];
+    const settled=await Promise.allSettled(loaders.map(async ([name,fn])=>[name,await fn()]));
+    const data={}; const errors=[];
+    for(let i=0;i<settled.length;i++){
+      const x=settled[i];
+      if(x.status==='fulfilled') data[x.value[0]]=x.value[1];
+      else errors.push(`${loaders[i][0]}: ${x.reason.message}`);
+    }
+    const available=Object.keys(data);
+    if(available.length<2) throw new Error('Fewer than two exchanges returned data. '+errors.join(' | '));
+    const allPairs=new Set(available.flatMap(v=>[...data[v].keys()]));
+    $('markets').textContent=allPairs.size.toLocaleString();
+    const min=Number($('minSpread').value)||1, budget=Number($('budget').value)||100;
+    const candidates=[];
+    for(const pair of allPairs) {
+      const quotes=available.filter(v=>data[v].has(pair)).map(v=>({venue:v,...data[v][pair]}));
+      for(const buy of quotes) for(const sell of quotes) {
+        if(buy.venue===sell.venue) continue;
+        const spread=(sell.bid-buy.ask)/buy.ask*100;
+        if(spread>=min) candidates.push({pair,buy:buy.venue,sell:sell.venue,ask:buy.ask,bid:sell.bid,spread});
+      }
+    }
+    candidates.sort((a,b)=>b.spread-a.spread);
+    $('candidates').textContent=candidates.length.toLocaleString();
+    const limit=Number($('maxChecks').value)||60;
+    const selected=candidates.slice(0,limit);
+    status(`Checking order-book depth for ${selected.length} candidates…`);
+    const verified=[];
+    for(let i=0;i<selected.length;i++){
+      const c=selected[i];
+      try{
+        const [buyBook,sellBook]=await Promise.all([orderBook(c.buy,c.pair),orderBook(c.sell,c.pair)]);
+        const buy=buyWithQuote(buyBook.asks,budget);
+        const sell=sellBase(sellBook.bids,buy.qty);
+        const net=sell.proceeds*(1-feeRate)-buy.cost*(1+feeRate);
+        const valid=buy.filled&&sell.filled&&buy.qty>0;
+        if(valid) verified.push({...c,net,qty:buy.qty,filled:true});
+      }catch(e){/* candidate omitted if its depth endpoint fails */}
+      status(`Checking order books: ${i+1}/${selected.length}`);
+    }
+    verified.sort((a,b)=>b.net-a.net);
+    $('verified').textContent=verified.length.toLocaleString();
+    if(!verified.length) $('results').innerHTML='<tr><td colspan="8" class="muted">No candidates passed the full-budget order-book depth check. Try a smaller budget or scan again later.</td></tr>';
+    else $('results').innerHTML=verified.map(x=>`<tr>
+      <td><b>${x.pair}</b></td><td>${x.buy}</td><td>${fmt(x.ask)}</td><td>${x.sell}</td><td>${fmt(x.bid)}</td>
+      <td class="good">${x.spread.toFixed(2)}%</td><td class="${x.net>=0?'good':'bad'}">${fmt(x.net)} USDT</td><td><span class="tag good">Budget depth found</span></td>
+    </tr>`).join('');
+    status(`Finished. ${available.join(', ')} ${errors.length?' · Some exchange feeds unavailable: '+errors.join(' | '):''}`);
+  } catch(e) {
+    status('Scan error: '+e.message);
+    $('results').innerHTML=`<tr><td colspan="8" class="bad">${e.message}</td></tr>`;
+  } finally {btn.disabled=false;}
+}
+$('scanBtn').addEventListener('click',runScan);
+</script>
+</body></html>
